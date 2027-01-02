@@ -19,6 +19,7 @@ import (
 // ruleEntry is a resolved validation rule, either a custom rule function or a builtin rule.
 type ruleEntry struct {
 	message string       // Default message of the builtin rule with the same name, if any.
+	i18nKey string       // I18n content key of the rule, precomputed for builtin rules.
 	custom  RuleFunc     // Custom rule function, non-nil for custom rules.
 	builtin builtin.Rule // Builtin rule, non-nil for builtin rules.
 }
@@ -45,6 +46,7 @@ var builtinRuleEntries = func() map[string]ruleEntry {
 	for _, rule := range rules {
 		entries[rule.Name()] = ruleEntry{
 			message: rule.Message(),
+			i18nKey: ruleMessagePrefixForI18n + rule.Name(),
 			builtin: rule,
 		}
 	}
@@ -62,7 +64,7 @@ func (v *Validator) resolveRule(name string) (ruleEntry, bool) {
 		ruleFunc = customRuleFuncMap[name]
 	}
 	if ruleFunc != nil {
-		return ruleEntry{message: builtinEntry.message, custom: ruleFunc}, true
+		return ruleEntry{message: builtinEntry.message, i18nKey: builtinEntry.i18nKey, custom: ruleFunc}, true
 	}
 	if hasBuiltin {
 		return builtinEntry, true
