@@ -80,11 +80,8 @@ func getStructSchema(structType reflect.Type) (*structSchema, error) {
 	if err != nil {
 		return nil, err
 	}
-	stored, loaded := structSchemaCache.LoadOrStore(structType, schema)
-	if loaded {
-		return stored.(*structSchema), nil
-	}
-	return schema, nil
+	stored, _ := structSchemaCache.LoadOrStore(structType, schema)
+	return stored.(*structSchema), nil
 }
 
 // buildStructSchema builds the validation schema for given struct type.

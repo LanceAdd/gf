@@ -108,6 +108,7 @@ func Test_StructSchema_Equivalence(t *testing.T) {
 		ctx := context.Background()
 		valid := PlainReq{Id: 1, Name: "john", Email: "john@example.com"}
 		invalid := PlainReq{Id: 0, Name: "", Email: "bad"}
+		assertSchemaMatchesGstructs(t, &valid)
 		assertSameValidationResult(t,
 			New(true).Bail().Data(&valid).Run(ctx),
 			New().Bail().Data(&valid).Run(ctx),
@@ -144,6 +145,7 @@ func Test_StructSchema_Equivalence(t *testing.T) {
 	gtest.C(t, func(t *gtest.T) {
 		ctx := context.Background()
 		zero := EmbeddedReq{}
+		assertSchemaMatchesGstructs(t, &zero)
 		assertSameValidationResult(t,
 			New(true).Bail().Data(&zero).Run(ctx),
 			New().Bail().Data(&zero).Run(ctx),
@@ -153,6 +155,7 @@ func Test_StructSchema_Equivalence(t *testing.T) {
 			New().Data(&zero).Run(ctx),
 		)
 		both := EmbeddedReq{Base: Base{BaseName: "base"}, PtrBase: &PtrBase{PtrName: "ptr"}}
+		assertSchemaMatchesGstructs(t, &both)
 		assertSameValidationResult(t,
 			New(true).Data(&both).Run(ctx),
 			New().Data(&both).Run(ctx),
@@ -183,11 +186,13 @@ func Test_StructSchema_Equivalence(t *testing.T) {
 	gtest.C(t, func(t *gtest.T) {
 		ctx := context.Background()
 		zero := DupReq{}
+		assertSchemaMatchesGstructs(t, &zero)
 		assertSameValidationResult(t,
 			New(true).Data(&zero).Run(ctx),
 			New().Data(&zero).Run(ctx),
 		)
 		withTime := DupReq{When: gtime.Now()}
+		assertSchemaMatchesGstructs(t, &withTime)
 		assertSameValidationResult(t,
 			New(true).Bail().Data(&withTime).Run(ctx),
 			New().Bail().Data(&withTime).Run(ctx),
@@ -202,6 +207,7 @@ func Test_StructSchema_Equivalence(t *testing.T) {
 	gtest.C(t, func(t *gtest.T) {
 		ctx := context.Background()
 		obj := RulesReq{A: "1", B: "2"}
+		assertSchemaMatchesGstructs(t, &obj)
 		sequenceRules := []string{"a@required", "b@required|length:3,5#b is invalid"}
 		assertSameValidationResult(t,
 			New(true).Data(&obj).Rules(sequenceRules).Run(ctx),
@@ -241,6 +247,7 @@ func Test_StructSchema_InterfaceFields(t *testing.T) {
 			New().RuleFunc("SchemaIfaceMetaRule", schemaMetaRuleFunc).Data(&obj).Run(ctx),
 		)
 		t.AssertNil(New(true).Data(&obj).Run(ctx))
+		t.AssertNil(New().Data(&obj).Run(ctx))
 
 		// A plain value is validated normally.
 		plain := IfaceReq{Time: "x"}
@@ -256,10 +263,11 @@ func Test_StructSchema_InterfaceFields(t *testing.T) {
 
 		// A gmeta.Meta value in an interface field marks the rule as whole-struct rule at runtime.
 		metaObj := IfaceReq{Time: "x", AnyMeta: gmeta.Meta{}}
-		assertSameValidationResult(t,
-			New(true).RuleFunc("SchemaIfaceMetaRule", schemaMetaRuleFunc).Data(&metaObj).Run(ctx),
-			New().RuleFunc("SchemaIfaceMetaRule", schemaMetaRuleFunc).Data(&metaObj).Run(ctx),
-		)
+		cachedErr := New(true).RuleFunc("SchemaIfaceMetaRule", schemaMetaRuleFunc).Data(&metaObj).Run(ctx)
+		uncachedErr := New().RuleFunc("SchemaIfaceMetaRule", schemaMetaRuleFunc).Data(&metaObj).Run(ctx)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+		t.Assert(strings.Contains(validationErrorString(cachedErr), "AnyMeta"), true)
 	})
 }
 
@@ -436,5 +444,338 @@ func Test_StructSchema_ConcurrentFirstUse(t *testing.T) {
 		for err := range errors {
 			t.AssertNil(err)
 		}
+	})
+}
+
+// Test_StructSchema_AliasTag tests the alias@rule validation tag form, its alias
+// name map lookups and the related rule/message renaming.
+func Test_StructSchema_AliasTag(t *testing.T) {
+	type AliasBaseA struct {
+		Name string `v:"aliasA@required"`
+	}
+	type AliasBaseB struct {
+		Name string `v:"required"`
+	}
+	type AliasReq struct {
+		AliasBaseA
+		AliasBaseB
+		Other string `v:"aliasOther@required"`
+	}
+	type RenameReq struct {
+		Name string `v:"aliasX@required"`
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		zero := AliasReq{}
+		assertSchemaMatchesGstructs(t, &zero)
+		assertSameValidationResult(t,
+			New(true).Data(&zero).Run(ctx),
+			New().Data(&zero).Run(ctx),
+		)
+		valid := AliasReq{
+			AliasBaseA: AliasBaseA{Name: "a"},
+			AliasBaseB: AliasBaseB{Name: "b"},
+			Other:      "o",
+		}
+		assertSchemaMatchesGstructs(t, &valid)
+		assertSameValidationResult(t,
+			New(true).Data(&valid).Run(ctx),
+			New().Data(&valid).Run(ctx),
+		)
+		t.AssertNil(New(true).Data(&valid).Run(ctx))
+	})
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		obj := RenameReq{}
+		// The rules map keyed by the field name is renamed to the alias name from the validation tag.
+		cachedErr := New(true).Data(&obj).Rules(map[string]string{"Name": "required"}).Run(ctx)
+		uncachedErr := New().Data(&obj).Rules(map[string]string{"Name": "required"}).Run(ctx)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+		t.Assert(strings.Contains(validationErrorString(cachedErr), "aliasX"), true)
+
+		// The custom message map keyed by the field name is renamed to the alias name as well.
+		messages := CustomMsg{"Name": map[string]string{"required": "alias name is required"}}
+		cachedErr = New(true).Data(&obj).Messages(messages).Run(ctx)
+		uncachedErr = New().Data(&obj).Messages(messages).Run(ctx)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+		t.Assert(strings.Contains(validationErrorString(cachedErr), "alias name is required"), true)
+	})
+}
+
+// Test_StructSchema_TaggedEmbed tests the embedded struct fields with alias tags,
+// which are kept as single FieldMap entries and validated recursively.
+func Test_StructSchema_TaggedEmbed(t *testing.T) {
+	type TaggedBase struct {
+		Name string `v:"required" p:"baseName"`
+	}
+	type TaggedPtrBase struct {
+		PtrName string `v:"required"`
+	}
+	type TaggedEmbedReq struct {
+		TaggedBase     `p:"base"`
+		*TaggedPtrBase `p:"ptrBase"`
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		zero := TaggedEmbedReq{}
+		assertSchemaMatchesGstructs(t, &zero)
+		cachedErr := New(true).Data(&zero).Run(ctx)
+		uncachedErr := New().Data(&zero).Run(ctx)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+
+		valid := TaggedEmbedReq{
+			TaggedBase:    TaggedBase{Name: "base"},
+			TaggedPtrBase: &TaggedPtrBase{PtrName: "ptr"},
+		}
+		assertSchemaMatchesGstructs(t, &valid)
+		assertSameValidationResult(t,
+			New(true).Data(&valid).Run(ctx),
+			New().Data(&valid).Run(ctx),
+		)
+		t.AssertNil(New(true).Data(&valid).Run(ctx))
+	})
+}
+
+// Test_StructSchema_ExportedFilter tests that unexported fields and unexported
+// embedded structs are ignored, the same as gstructs.FieldMap/TagFields.
+func Test_StructSchema_ExportedFilter(t *testing.T) {
+	type hiddenEmbed struct {
+		HiddenName string `v:"required"`
+	}
+	type ExportedFilterReq struct {
+		hiddenEmbed
+		Visible string `v:"required"`
+		hidden  string `v:"required"`
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		obj := ExportedFilterReq{}
+		assertSchemaMatchesGstructs(t, &obj)
+		cachedErr := New(true).Data(&obj).Run(ctx)
+		uncachedErr := New().Data(&obj).Run(ctx)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+		errorString := validationErrorString(cachedErr)
+		t.Assert(strings.Contains(errorString, "Visible"), true)
+		t.Assert(strings.Contains(errorString, "hidden"), false)
+		t.Assert(strings.Contains(errorString, "HiddenName"), false)
+	})
+}
+
+// Test_StructSchema_EarlyReturn tests the early returns for structs without
+// validation tags and empty validation data.
+func Test_StructSchema_EarlyReturn(t *testing.T) {
+	type NoTagReq struct {
+		Name string
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		assertSchemaMatchesGstructs(t, NoTagReq{})
+		assertSameValidationResult(t,
+			New(true).Data(NoTagReq{}).Run(ctx),
+			New().Data(NoTagReq{}).Run(ctx),
+		)
+		t.AssertNil(New(true).Data(NoTagReq{}).Run(ctx))
+		assertSameValidationResult(t,
+			New(true).Data(NoTagReq{}).Messages("whatever").Run(ctx),
+			New().Data(NoTagReq{}).Messages("whatever").Run(ctx),
+		)
+		t.AssertNil(New(true).Data(NoTagReq{}).Messages("whatever").Run(ctx))
+	})
+}
+
+// Test_StructSchema_ObjectValues tests the object type resolution and value
+// materialization helpers directly.
+func Test_StructSchema_ObjectValues(t *testing.T) {
+	type Obj struct {
+		Name string `v:"required"`
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		// Non-struct input returns the same error as gstructs.
+		_, err := structValueOfObject(123)
+		t.AssertNE(err, nil)
+		_, gstructsErr := gstructs.FieldMap(gstructs.FieldMapInput{
+			Pointer:          123,
+			PriorityTagArray: aliasNameTagPriority,
+			RecursiveOption:  gstructs.RecursiveOptionEmbedded,
+		})
+		t.AssertNE(gstructsErr, nil)
+		t.Assert(err.Error(), gstructsErr.Error())
+
+		// The schema path and the gstructs path return the same error for a non-struct object.
+		cachedErr := New(true).doCheckStructWithSchema(ctx, 123)
+		uncachedErr := New().doCheckStruct(ctx, 123)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+
+		// A reflect.Value input.
+		obj := Obj{}
+		value, err := structValueOfObject(reflect.ValueOf(&obj))
+		t.AssertNil(err)
+		t.Assert(value.Type() == reflect.TypeOf(Obj{}), true)
+
+		// A nil pointer input is treated as the zero value of its element type.
+		value, err = structValueOfObject((*Obj)(nil))
+		t.AssertNil(err)
+		t.Assert(value.Type() == reflect.TypeOf(Obj{}), true)
+		t.Assert(value.Interface() == any(Obj{}), true)
+
+		// Slice and array inputs are treated as the zero value of their element type.
+		value, err = structValueOfObject([]Obj{})
+		t.AssertNil(err)
+		t.Assert(value.Type() == reflect.TypeOf(Obj{}), true)
+		value, err = structValueOfObject([1]Obj{})
+		t.AssertNil(err)
+		t.Assert(value.Type() == reflect.TypeOf(Obj{}), true)
+		value, err = structValueOfObject(&[]Obj{})
+		t.AssertNil(err)
+		t.Assert(value.Type() == reflect.TypeOf(Obj{}), true)
+	})
+	gtest.C(t, func(t *gtest.T) {
+		type Inner struct {
+			Name string
+		}
+		type Outer struct {
+			Inner *Inner
+		}
+		outer := Outer{}
+		structValue, err := structValueOfObject(&outer)
+		t.AssertNil(err)
+		materialized := materializeFieldValue(structValue, []int{0, 0})
+		t.Assert(materialized.Kind(), reflect.String)
+		t.Assert(materialized.String(), "")
+
+		outer.Inner = &Inner{Name: "x"}
+		structValue, err = structValueOfObject(&outer)
+		t.AssertNil(err)
+		materialized = materializeFieldValue(structValue, []int{0, 0})
+		t.Assert(materialized.String(), "x")
+	})
+}
+
+// Test_StructSchema_NestedEmbedError tests the error propagation when a nested
+// embedded struct embeds a non-struct type.
+func Test_StructSchema_NestedEmbedError(t *testing.T) {
+	type NestedSchemaInt int
+	type BadInner struct {
+		NestedSchemaInt
+	}
+	type BadOuter struct {
+		BadInner
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		obj := BadOuter{}
+		cachedErr := New(true).Data(&obj).Run(ctx)
+		uncachedErr := New().Data(&obj).Run(ctx)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+	})
+}
+
+// Test_StructSchema_CyclicEmbed tests that the schema building stops at the pointer
+// embedding cycle on the ancestor path. The validation itself is not executed for
+// cyclic types, as the runtime recursion is unbounded as before.
+func Test_StructSchema_CyclicEmbed(t *testing.T) {
+	type SchemaCyclic struct {
+		*SchemaCyclic
+		Name string `v:"required"`
+	}
+	gtest.C(t, func(t *gtest.T) {
+		schema, err := getStructSchema(reflect.TypeOf(SchemaCyclic{}))
+		t.AssertNil(err)
+		t.Assert(len(schema.fields), 2)
+		t.Assert(schema.fields[0].key, "SchemaCyclic")
+		t.Assert(schema.fields[0].embedded, true)
+		t.Assert(len(schema.tagFields), 1)
+		t.Assert(schema.tagFields[0].name, "Name")
+	})
+}
+
+// Test_StructSchema_TagVariants tests the long tag names, the tag priority fallback
+// and the trailing "-" tag quirk against the gstructs results.
+func Test_StructSchema_TagVariants(t *testing.T) {
+	type TagVariantsReq struct {
+		LongValid string `valid:"required"`
+		BothValid string `v:"required" valid:"length:1,3"`
+		DashValid string `valid:"-" v:"required"`
+		LongParam string `param:"longAlias" v:"required"`
+		DashParam string `p:"-"`
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		zero := TagVariantsReq{}
+		schema := assertSchemaMatchesGstructs(t, &zero)
+		// The `p:"-"` quirk is kept: the trailing "-" becomes the alias key.
+		foundDashKey := false
+		for _, field := range schema.fields {
+			if field.key == "-" {
+				foundDashKey = true
+			}
+		}
+		t.Assert(foundDashKey, true)
+		assertSameValidationResult(t,
+			New(true).Data(&zero).Run(ctx),
+			New().Data(&zero).Run(ctx),
+		)
+		valid := TagVariantsReq{
+			LongValid: "x",
+			BothValid: "abc",
+			DashValid: "x",
+			LongParam: "x",
+			DashParam: "x",
+		}
+		assertSameValidationResult(t,
+			New(true).Data(&valid).Run(ctx),
+			New().Data(&valid).Run(ctx),
+		)
+		t.AssertNil(New(true).Data(&valid).Run(ctx))
+	})
+}
+
+// Test_StructSchema_AssocLookups tests the alias lookups and the nested field
+// handling with associated validation data.
+func Test_StructSchema_AssocLookups(t *testing.T) {
+	type AssocChild struct {
+		Name string `v:"required"`
+	}
+	type AssocReq struct {
+		Name  string `v:"aliasX@required"`
+		Child AssocChild
+		List  []string `v:"required" p:"listAlias"`
+	}
+	gtest.C(t, func(t *gtest.T) {
+		ctx := context.Background()
+		obj := AssocReq{}
+
+		// The field name variant in the assoc map is found for the alias name from the validation tag.
+		cachedErr := New(true).Data(&obj).Assoc(map[string]any{"name": "john"}).Run(ctx)
+		uncachedErr := New().Data(&obj).Assoc(map[string]any{"name": "john"}).Run(ctx)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+
+		// The alias tag value in the assoc map is used for the nested kind field,
+		// and the nested struct value is validated recursively.
+		cachedErr = New(true).Data(&obj).Assoc(map[string]any{
+			"name":      "john",
+			"listAlias": []string{"a"},
+			"child":     map[string]any{"name": "kid"},
+		}).Run(ctx)
+		uncachedErr = New().Data(&obj).Assoc(map[string]any{
+			"name":      "john",
+			"listAlias": []string{"a"},
+			"child":     map[string]any{"name": "kid"},
+		}).Run(ctx)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
+		t.AssertNil(cachedErr)
+
+		// A nil nested struct value goes through the default kind branch.
+		cachedErr = New(true).Data(&obj).Assoc(map[string]any{"name": "john", "listAlias": []string{"a"}}).Run(ctx)
+		uncachedErr = New().Data(&obj).Assoc(map[string]any{"name": "john", "listAlias": []string{"a"}}).Run(ctx)
+		t.AssertNE(cachedErr, nil)
+		assertSameValidationResult(t, cachedErr, uncachedErr)
 	})
 }
