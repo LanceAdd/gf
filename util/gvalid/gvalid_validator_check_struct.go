@@ -20,6 +20,10 @@ import (
 )
 
 func (v *Validator) doCheckStruct(ctx context.Context, object any) Error {
+	// The cache-enabled path uses the cached type-level schema, see doCheckStructWithSchema.
+	if v.cache {
+		return v.doCheckStructWithSchema(ctx, object)
+	}
 	var (
 		errorMaps           = make(map[string]map[string]error) // Returning error.
 		fieldToAliasNameMap = make(map[string]string)           // Field names to alias name map.
@@ -48,62 +52,17 @@ func (v *Validator) doCheckStruct(ctx context.Context, object any) Error {
 
 	var (
 		inputParamMap  map[string]any
-		checkRules     = make([]fieldRule, 0)
-		nameToRuleMap  = make(map[string]string) // just for internally searching index purpose.
-		customMessage  = make(CustomMsg)         // Custom rule error message map.
-		checkValueData = v.assoc                 // Ready to be validated data.
+		checkValueData = v.assoc // Ready to be validated data.
 	)
 	if checkValueData == nil {
 		checkValueData = object
 	}
-	switch assertValue := v.rules.(type) {
-	// Sequence tag: []sequence tag
-	// Sequence has order for error results.
-	case []string:
-		for _, tag := range assertValue {
-			name, rule, msg := v.parseTagValue(tag)
-			if len(name) == 0 {
-				continue
-			}
-			if len(msg) > 0 {
-				var (
-					msgArray  = strings.Split(msg, "|")
-					ruleArray = strings.Split(rule, "|")
-				)
-				for k, ruleKey := range ruleArray {
-					// If length of custom messages is lesser than length of rules,
-					// the rest rules use the default error messages.
-					if len(msgArray) <= k {
-						continue
-					}
-					if len(msgArray[k]) == 0 {
-						continue
-					}
-					ruleName, _, _ := strings.Cut(ruleKey, ":")
-					if _, ok := customMessage[name]; !ok {
-						customMessage[name] = make(map[string]string)
-					}
-					customMessage[name].(map[string]string)[strings.TrimSpace(ruleName)] = strings.TrimSpace(msgArray[k])
-				}
-			}
-			nameToRuleMap[name] = rule
-			checkRules = append(checkRules, fieldRule{
-				Name: name,
-				Rule: rule,
-			})
-		}
-
-	// Map type rules does not support sequence.
-	// Format: map[key]rule
-	case map[string]string:
-		nameToRuleMap = assertValue
-		for name, rule := range assertValue {
-			checkRules = append(checkRules, fieldRule{
-				Name: name,
-				Rule: rule,
-			})
-		}
-	}
+	var (
+		checkRules    = make([]fieldRule, 0)
+		nameToRuleMap = make(map[string]string) // just for internally searching index purpose.
+		customMessage = make(CustomMsg)         // Custom rule error message map.
+	)
+	v.parseStructRules(v.rules, &checkRules, &nameToRuleMap, customMessage)
 	// If there's no struct tag and validation rules, it does nothing and returns quickly.
 	if len(tagFields) == 0 && len(checkRules) == 0 && isEmptyData && isEmptyAssoc {
 		return nil
@@ -189,41 +148,10 @@ func (v *Validator) doCheckStruct(ctx context.Context, object any) Error {
 			continue
 		}
 
-		if len(msg) > 0 {
-			var (
-				msgArray  = strings.Split(msg, "|")
-				ruleArray = strings.Split(rule, "|")
-			)
-			for k, ruleKey := range ruleArray {
-				// If length of custom messages is lesser than length of rules,
-				// the rest rules use the default error messages.
-				if len(msgArray) <= k {
-					continue
-				}
-				if len(msgArray[k]) == 0 {
-					continue
-				}
-				ruleName, _, _ := strings.Cut(ruleKey, ":")
-				if _, ok := customMessage[name]; !ok {
-					customMessage[name] = make(map[string]string)
-				}
-				customMessage[name].(map[string]string)[strings.TrimSpace(ruleName)] = strings.TrimSpace(msgArray[k])
-			}
-		}
+		addCustomMessageFromTagValue(customMessage, name, rule, msg)
 	}
 
-	// Custom error messages,
-	// which have the most priority than `rules` and struct tag.
-	if msg, ok := v.messages.(CustomMsg); ok && len(msg) > 0 {
-		for k, msgName := range msg {
-			if aliasName, ok := fieldToAliasNameMap[k]; ok {
-				// Overwrite the key of field name.
-				customMessage[aliasName] = msgName
-			} else {
-				customMessage[k] = msgName
-			}
-		}
-	}
+	v.mergeStructCustomMessages(customMessage, fieldToAliasNameMap)
 
 	// Temporary variable for value.
 	var value any
@@ -285,11 +213,127 @@ func (v *Validator) doCheckStruct(ctx context.Context, object any) Error {
 	}
 
 	// The following logic is the same as some of CheckMap but with sequence support.
-	for _, checkRuleItem := range checkRules {
+	v.doCheckStructResolvedRules(ctx, doCheckStructResolvedRulesInput{
+		CheckRules:          checkRules,
+		InputParamMap:       inputParamMap,
+		FieldToAliasNameMap: fieldToAliasNameMap,
+		CustomMessage:       customMessage,
+		CheckValueData:      checkValueData,
+		ErrorMaps:           errorMaps,
+	})
+	if len(errorMaps) > 0 {
+		return newValidationError(
+			gcode.CodeValidationFailed,
+			append(checkRules, resultSequenceRules...),
+			errorMaps,
+		)
+	}
+	return nil
+}
+
+// parseStructRules parses the custom validation rules into the resolved field rules,
+// the name to rule map and the custom message map. The caller initializes the maps,
+// so that they stay on the stack as in the non-cached path.
+func (v *Validator) parseStructRules(
+	rules any,
+	checkRules *[]fieldRule,
+	nameToRuleMap *map[string]string,
+	customMessage CustomMsg,
+) {
+	switch assertValue := rules.(type) {
+	// Sequence tag: []sequence tag
+	// Sequence has order for error results.
+	case []string:
+		for _, tag := range assertValue {
+			name, rule, msg := v.parseTagValue(tag)
+			if len(name) == 0 {
+				continue
+			}
+			addCustomMessageFromTagValue(customMessage, name, rule, msg)
+			(*nameToRuleMap)[name] = rule
+			*checkRules = append(*checkRules, fieldRule{
+				Name: name,
+				Rule: rule,
+			})
+		}
+
+	// Map type rules does not support sequence.
+	// Format: map[key]rule
+	case map[string]string:
+		*nameToRuleMap = assertValue
+		for name, rule := range assertValue {
+			*checkRules = append(*checkRules, fieldRule{
+				Name: name,
+				Rule: rule,
+			})
+		}
+	}
+}
+
+// addCustomMessageFromTagValue parses the custom message part of one validation tag value
+// into the custom message map. It does nothing if msg is empty.
+func addCustomMessageFromTagValue(customMessage CustomMsg, name, rule, msg string) {
+	if len(msg) == 0 {
+		return
+	}
+	var (
+		msgArray  = strings.Split(msg, "|")
+		ruleArray = strings.Split(rule, "|")
+	)
+	for k, ruleKey := range ruleArray {
+		// If length of custom messages is lesser than length of rules,
+		// the rest rules use the default error messages.
+		if len(msgArray) <= k {
+			continue
+		}
+		if len(msgArray[k]) == 0 {
+			continue
+		}
+		ruleName, _, _ := strings.Cut(ruleKey, ":")
+		if _, ok := customMessage[name]; !ok {
+			customMessage[name] = make(map[string]string)
+		}
+		customMessage[name].(map[string]string)[strings.TrimSpace(ruleName)] = strings.TrimSpace(msgArray[k])
+	}
+}
+
+// mergeStructCustomMessages merges the custom error messages from v.messages,
+// which have the most priority than `rules` and struct tag.
+func (v *Validator) mergeStructCustomMessages(customMessage CustomMsg, fieldToAliasNameMap map[string]string) {
+	msg, ok := v.messages.(CustomMsg)
+	if !ok || len(msg) == 0 {
+		return
+	}
+	for k, msgName := range msg {
+		if aliasName, ok := fieldToAliasNameMap[k]; ok {
+			// Overwrite the key of field name.
+			customMessage[aliasName] = msgName
+		} else {
+			customMessage[k] = msgName
+		}
+	}
+}
+
+// doCheckStructResolvedRulesInput is the input of doCheckStructResolvedRules.
+type doCheckStructResolvedRulesInput struct {
+	CheckRules          []fieldRule                 // Resolved field rules to be validated.
+	InputParamMap       map[string]any              // Input parameters map for value retrieving.
+	FieldToAliasNameMap map[string]string           // Field names to alias names map.
+	CustomMessage       CustomMsg                   // Custom rule error message map.
+	CheckValueData      any                         // Ready to be validated data.
+	ErrorMaps           map[string]map[string]error // Validation errors to be merged into.
+}
+
+// doCheckStructResolvedRules validates each resolved field rule against the input parameter map
+// and merges the validation errors into ErrorMaps.
+func (v *Validator) doCheckStructResolvedRules(ctx context.Context, in doCheckStructResolvedRulesInput) {
+	// Temporary variable for value.
+	var value any
+	for _, checkRuleItem := range in.CheckRules {
 		// it ignores Meta object.
 		if !checkRuleItem.IsMeta {
 			value = getPossibleValueFromMap(
-				inputParamMap, checkRuleItem.Name, fieldToAliasNameMap[checkRuleItem.Name],
+				in.InputParamMap, checkRuleItem.Name, in.FieldToAliasNameMap[checkRuleItem.Name],
 			)
 		}
 		// Empty json string checks according to mapping field kind.
@@ -314,9 +358,9 @@ func (v *Validator) doCheckStruct(ctx context.Context, object any) Error {
 			Value:     value,
 			ValueType: checkRuleItem.FieldType,
 			Rule:      checkRuleItem.Rule,
-			Messages:  customMessage[checkRuleItem.Name],
-			DataRaw:   checkValueData,
-			DataMap:   inputParamMap,
+			Messages:  in.CustomMessage[checkRuleItem.Name],
+			DataRaw:   in.CheckValueData,
+			DataMap:   in.InputParamMap,
 		}); validatedError != nil {
 			_, errorItem := validatedError.FirstItem()
 			// ============================================================
@@ -337,11 +381,11 @@ func (v *Validator) doCheckStruct(ctx context.Context, object any) Error {
 					continue
 				}
 			}
-			if _, ok := errorMaps[checkRuleItem.Name]; !ok {
-				errorMaps[checkRuleItem.Name] = make(map[string]error)
+			if _, ok := in.ErrorMaps[checkRuleItem.Name]; !ok {
+				in.ErrorMaps[checkRuleItem.Name] = make(map[string]error)
 			}
 			for ruleKey, errorItemMsgMap := range errorItem {
-				errorMaps[checkRuleItem.Name][ruleKey] = errorItemMsgMap
+				in.ErrorMaps[checkRuleItem.Name][ruleKey] = errorItemMsgMap
 			}
 			// Bail feature.
 			if v.bail {
@@ -349,14 +393,6 @@ func (v *Validator) doCheckStruct(ctx context.Context, object any) Error {
 			}
 		}
 	}
-	if len(errorMaps) > 0 {
-		return newValidationError(
-			gcode.CodeValidationFailed,
-			append(checkRules, resultSequenceRules...),
-			errorMaps,
-		)
-	}
-	return nil
 }
 
 func getPossibleValueFromMap(inputParamMap map[string]any, fieldName, aliasName string) (value any) {
