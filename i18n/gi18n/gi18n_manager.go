@@ -244,6 +244,10 @@ func (m *Manager) init(ctx context.Context) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// It might have been initialized by another goroutine while waiting for the lock.
+	if m.data != nil {
+		return
+	}
 	switch m.pathType {
 	case pathTypeGres:
 		files := m.options.Resource.ScanDirFile(m.options.Path, "*.*", true)
@@ -279,41 +283,46 @@ func (m *Manager) init(ctx context.Context) {
 		}
 	case pathTypeNormal:
 		files, _ := gfile.ScanDirFile(m.options.Path, "*.*", true)
-		if len(files) == 0 {
-			return
-		}
-		var (
-			path  string
-			lang  string
-			array []string
-		)
-		m.data = make(map[string]map[string]string)
-		for _, file := range files {
-			path = file[len(m.options.Path)+1:]
-			array = strings.Split(path, gfile.Separator)
-			if len(array) > 1 {
-				lang = array[0]
-			} else if len(array) == 1 {
-				lang = gfile.Name(array[0])
-			}
-			if m.data[lang] == nil {
-				m.data[lang] = make(map[string]string)
-			}
-			if j, err := gjson.LoadPath(file, gjson.Options{}); err == nil {
-				for k, v := range j.Var().Map() {
-					m.data[lang][k] = gconv.String(v)
+		if len(files) > 0 {
+			var (
+				path  string
+				lang  string
+				array []string
+			)
+			m.data = make(map[string]map[string]string)
+			for _, file := range files {
+				path = file[len(m.options.Path)+1:]
+				array = strings.Split(path, gfile.Separator)
+				if len(array) > 1 {
+					lang = array[0]
+				} else if len(array) == 1 {
+					lang = gfile.Name(array[0])
 				}
-			} else {
-				intlog.Errorf(ctx, "load i18n file '%s' failed: %+v", file, err)
+				if m.data[lang] == nil {
+					m.data[lang] = make(map[string]string)
+				}
+				if j, err := gjson.LoadPath(file, gjson.Options{}); err == nil {
+					for k, v := range j.Var().Map() {
+						m.data[lang][k] = gconv.String(v)
+					}
+				} else {
+					intlog.Errorf(ctx, "load i18n file '%s' failed: %+v", file, err)
+				}
 			}
+			intlog.Printf(ctx, "i18n files loaded in path: %s", m.options.Path)
+			// Monitor changes of i18n files for hot reload feature.
+			_, _ = gfsnotify.Add(m.options.Path, func(event *gfsnotify.Event) {
+				intlog.Printf(ctx, `i18n file changed: %s`, event.Path)
+				// Any changes of i18n files, clear the data.
+				m.reset()
+				gfsnotify.Exit()
+			})
 		}
-		intlog.Printf(ctx, "i18n files loaded in path: %s", m.options.Path)
-		// Monitor changes of i18n files for hot reload feature.
-		_, _ = gfsnotify.Add(m.options.Path, func(event *gfsnotify.Event) {
-			intlog.Printf(ctx, `i18n file changed: %s`, event.Path)
-			// Any changes of i18n files, clear the data.
-			m.reset()
-			gfsnotify.Exit()
-		})
+	}
+	if m.data == nil {
+		// It marks the manager as initialized even if there's no i18n file at all.
+		// Otherwise every following call would enter this write-lock path again
+		// and rescan the file path.
+		m.data = make(map[string]map[string]string)
 	}
 }
