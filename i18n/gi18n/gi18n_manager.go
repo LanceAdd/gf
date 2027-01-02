@@ -244,7 +244,13 @@ func (m *Manager) init(ctx context.Context) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// It might have been initialized by another goroutine while waiting for the lock.
+	m.initLocked(ctx)
+}
+
+// initLocked initializes the manager data. It returns directly if the data has been
+// initialized by another goroutine while waiting for the write lock.
+// The caller must hold m.mu for writing.
+func (m *Manager) initLocked(ctx context.Context) {
 	if m.data != nil {
 		return
 	}
